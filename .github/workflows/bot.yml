@@ -1,31 +1,30 @@
 name: gym-bot
 
-# Each run lasts ~5h40m. When it finishes cleanly it starts the next run itself
-# (workflow_dispatch), and concurrency makes that run take over the moment this one ends.
-# GitHub's schedule is only a backup: it is best-effort and often skips hours, so it
-# can't be what keeps the bot alive.
-# If the bot fails to start, the chain stops (no crash loop); the schedule retries.
+# Same uptime trick as Hans: each run lasts ~5h40m and, as soon as it starts,
+# queues its own successor (workflow_dispatch). The concurrency guard holds that
+# queued run until the current one ends, so it takes over within ~1 min.
+# GitHub's hourly cron is only a backup: it is often hours late.
 # A push to main also starts a run, so a new version goes live without a manual click
 # (if a run is already going, the new one waits for it; cancel the old run to switch now).
 on:
   push:
     branches: [main]
   schedule:
-    - cron: "0 * * * *"
+    - cron: "41 * * * *"   # backup only; off the :00 rush
   workflow_dispatch:
     inputs:
       chained:
-        description: "Started by the previous run (internal; leave unticked)"
+        description: "Queued by the previous run (internal; leave unticked)"
         type: boolean
         default: false
+
+permissions:
+  actions: write     # queue the next run
+  contents: read
 
 concurrency:
   group: gym-bot
   cancel-in-progress: false
-
-permissions:
-  actions: write     # lets a run start the next one
-  contents: read
 
 jobs:
   run:
@@ -33,6 +32,22 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v5
+
+      - name: Queue the next run (no gap between runs)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Crash-loop guard: if the last finished run was short (< 15 min), don't
+          # chain; the hourly cron retries instead of looping every minute.
+          last=$(gh api "repos/${{ github.repository }}/actions/workflows/bot.yml/runs?status=completed&per_page=10" \
+            --jq '[.workflow_runs[] | select(.conclusion != "cancelled" and .conclusion != "skipped")][0]
+                  | if . == null then 99999 else (((.updated_at|fromdate) - (.run_started_at|fromdate))|floor) end' || echo 99999)
+          if [ "${last:-99999}" -lt 900 ]; then
+            echo "::warning::last run lasted only ${last}s, not chaining (cron will retry)"
+          else
+            gh workflow run bot.yml --ref "${{ github.ref_name }}" -f chained=true || echo "::warning::could not queue next run"
+          fi
+
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -48,7 +63,3 @@ jobs:
           # hello on new versions and manual starts, not on automatic handovers
           ANNOUNCE: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.chained) }}
           PYTHONUNBUFFERED: "1"
-      - name: Start the next run
-        run: gh workflow run bot.yml --repo "$GITHUB_REPOSITORY" --ref main -f chained=true
-        env:
-          GH_TOKEN: ${{ github.token }}
